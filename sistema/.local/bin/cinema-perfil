@@ -1,0 +1,57 @@
+#!/usr/bin/python3
+"""Troca perfil do player em execucao.
+   cinema-perfil                 lista os perfis e o estado atual
+   cinema-perfil surround-amplo  audio
+   cinema-perfil img-sombra      imagem
+   cinema-perfil cor-frio        cor (categoria)
+   cinema-perfil gamma 12        ajuste solto de qualquer propriedade
+"""
+import json, socket, sys, glob
+
+AUDIO = ["surround-amplo-48k", "surround-amplo-48k-eq", "surround-amplo", "surround-suave", "noite", "surround-amplo-48k-lfe", "estereo"]
+IMAGEM = ["img-cru"]
+COR = ["cor-frio", "cor-quente", "cor-vivo"]
+GEO = ["tela-cheia", "tela-cru"]
+
+socks = [s for s in ("/tmp/mpv-cinema.sock",) if glob.os.path.exists(s)]
+if not socks:
+    sys.exit("nenhum player rodando (socket nao encontrado)")
+
+s = socket.socket(socket.AF_UNIX); s.connect(socks[0]); s.settimeout(6)
+def cmd(c):
+    s.sendall((json.dumps({"command": c}) + "\n").encode()); buf = b""
+    while b"\n" not in buf: buf += s.recv(65536)
+    return json.loads(buf.split(b"\n")[0])
+
+if len(sys.argv) == 1:
+    print("audio :", "  ".join(AUDIO))
+    print("imagem:", "  ".join(IMAGEM))
+    print("cor   :", "  ".join(COR), " cor-cru")
+    print("geom  :", "  ".join(GEO))
+    print()
+    for p in ("gamma", "brightness", "contrast", "deband"):
+        print(f"  {p:<12} = {cmd(['get_property', p])['data']}")
+    af = cmd(["get_property", "af"])["data"]
+    g = af[0]["params"]["graph"] if af else ""
+    import re
+    w = re.search(r"volume=([\d.]+)\[wet\]", g)
+    hrtf = "SADIE 48k" if "sadie" in g else ("MIT 44,1k" if "mit_kemar" in g else "-")
+    print(f"  {'audio':<12} = " + ("estereo" if not g else f"traseiros {w.group(1) if w else '?'}  HRTF {hrtf}"))
+    sh = [x for x in (cmd(["get_property", "glsl-shaders"])["data"] or []) if x]
+    print(f"  {'cor':<12} = " + (sh[0].rsplit("/", 1)[-1].replace(".glsl", "") if sh else "cru"))
+    sys.exit(0)
+
+alvo = sys.argv[1]
+if alvo == "cor-cru":
+    # perfil com glsl-shaders= deixaria [""], nao lista vazia: usa change-list
+    print("cor-cru:", cmd(["change-list", "glsl-shaders", "clr", ""])["error"])
+elif alvo in AUDIO + IMAGEM + COR + GEO:
+    r = cmd(["apply-profile", alvo])
+    print(f"{alvo}: {r['error']}")
+elif len(sys.argv) == 3:
+    v = sys.argv[2]
+    try: v = float(v) if "." in v else int(v)
+    except ValueError: v = {"true": True, "false": False}.get(v, v)
+    print(f"{alvo} = {v}: {cmd(['set_property', alvo, v])['error']}")
+else:
+    sys.exit(f"desconhecido: {alvo}\naudio: {AUDIO}\nimagem: {IMAGEM}\ncor: {COR}\ngeom: {GEO}")

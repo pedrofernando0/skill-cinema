@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# cinema — modo cinema para qualquer mídia: TV 4K + áudio binaural no fone.
+#   cinema <arquivo.mkv>          um arquivo
+#   cinema <pasta>                a pasta inteira, em ordem, no automático
+#   cinema <pasta> 5              da 5a mídia em diante
+#   cinema <alvo> <n> surround-amplo-48k     escolhendo o perfil de áudio
+set -euo pipefail
+
+JDSP_APP="me.timschneeberger.jdsp4linux"
+
+ajuda() {
+cat <<'TXT'
+cinema — modo cinema: TV 4K + audio binaural no fone
+
+  cinema <arquivo.mkv>                  toca um arquivo
+  cinema <pasta>                        a pasta inteira, em ordem
+  cinema <pasta> 5                      da 5a midia em diante
+  cinema <pasta> noite                  escolhendo o perfil de audio
+  cinema <pasta> 5 surround-amplo       indice + perfil
+  cinema help                           esta ajuda
+
+PERFIS DE AUDIO (3o argumento, ou 2o se nao houver indice)
+  surround-amplo-48k      padrao: HRTF binaural, palco largo, 48 kHz
+  surround-amplo-48k-eq   HRTF binaural 48k + AutoEq do fone supra (curva do modelo irmao)
+  surround-amplo          o mesmo, sem forcar 48 kHz
+  surround-suave          palco mais estreito, menos processamento
+  estereo                 sem HRTF, estereo puro
+  noite                   avulso: faixa dinamica comprimida, para volume baixo
+
+TECLAS DURANTE O FILME
+  F1 imagem    F2 audio    F3 geometria    F4 taxa da TV   (Shift volta o ciclo)
+  b  deband    v  legenda   >  proxima      <  anterior
+
+COMANDOS IRMAOS
+  cinema-perfil              lista perfis e o estado do player em execucao
+  cinema-perfil noite        troca o perfil sem parar o filme
+  cinema-perfil gamma 12     ajusta qualquer propriedade solta
+  hz 24 | hz 60              taxa de atualizacao da TV (60 Hz e o padrao)
+  tv-modo so-tv              so a TV, em 4K (status|cinema|so-tv|so-tv-24|espelho|notebook)
+  calibrar                   medicao de imagem
+
+DSP
+  O JamesDSP fica NEUTRO ao conectar o fone; quem carrega o preset e este comando.
+  Os MACs vem de ~/.config/musica/fones.conf (FONE_INTRA_MAC, FONE_SUPRA_MAC).
+  fone supra -> Cinema_Supra (curva medida de um modelo irmao do mesmo fabricante)
+  fone intra -> Cinema_Intra (mediana das curvas musicais = correcao do transdutor)
+  Para audio musical, use o comando `musica` (veja `musica help`).
+TXT
+}
+
+# Carrega o preset de DSP do fone conectado. A regra por dispositivo deixa tudo
+# neutro na conexao de proposito: cada comando e responsavel pelo proprio preset.
+carregar_dsp_cinema() {
+  pactl set-default-sink jamesdsp_sink 2>/dev/null || true
+  local saida preset
+  saida=$(pw-link -l 2>/dev/null | grep -A2 "^jdsp_.*:output_FL" | grep -oE "bluez_output\.[0-9A-F_]+" | head -n1 || true)
+  if [[ -z "$saida" ]]; then
+    saida=$(pactl list short sinks 2>/dev/null | grep -oE "bluez_output\.[0-9A-F_]+" | head -n1 || true)
+  fi
+  # MACs locais, fora do repositorio: ~/.config/musica/fones.conf
+  local FONE_INTRA_MAC="" FONE_SUPRA_MAC="" intra supra
+  [[ -r "$HOME/.config/musica/fones.conf" ]] && . "$HOME/.config/musica/fones.conf"
+  intra="${FONE_INTRA_MAC//:/_}"; supra="${FONE_SUPRA_MAC//:/_}"
+  if [[ -n "$supra" && "$saida" == *"${supra^^}"* ]]; then preset="Cinema_Supra"
+  elif [[ -n "$intra" && "$saida" == *"${intra^^}"* ]]; then preset="Cinema_Intra"
+  else return 0
+  fi
+  flatpak run "$JDSP_APP" --load-preset "$preset" >/dev/null 2>&1 || true
+  echo "   dsp: $preset"
+}
+
+case "${1:-}" in
+  help|-h|--help) ajuda; exit 0 ;;
+esac
+
+ALVO="${1:-}"; N="${2:-1}"; PERFIL="${3:-surround-amplo-48k}"
+[[ -z "$ALVO" ]] && { echo "uso: cinema <arquivo|pasta> [n inicial] [surround-amplo-48k|surround-amplo-48k-eq|surround-amplo|surround-suave|noite|estereo]"; exit 1; }
+# 3o argumento pode ser o perfil sem indice: cinema <pasta> noite
+case "$N" in surround-amplo-48k|surround-amplo-48k-eq|surround-amplo|surround-suave|noite|estereo) PERFIL="$N"; N=1;; esac
+
+if [[ -d "$ALVO" ]]; then
+  mapfile -t MIDIA < <(python3 - "$ALVO" <<'PY'
+import re, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+exts = {".mkv", ".mp4", ".avi", ".m4v", ".webm", ".mov"}
+skip_dirs = {"featurettes", "extras", "subs", "subtitles", "soundtrack", "sample"}
+files = []
+for p in root.rglob("*"):
+    if not p.is_file() or p.suffix.lower() not in exts:
+        continue
+    rel = p.relative_to(root).parts
+    if len(rel) > 2 or any(part.lower() in skip_dirs for part in rel[:-1]) or "sample" in p.name.lower():
+        continue
+    m = re.search(r"[Ss](\d+)[Ee](\d+)", p.name)
+    key = (int(m.group(1)), int(m.group(2)), p.name.lower()) if m else (9999, 9999, p.name.lower())
+    files.append((key, str(p)))
+for _, f in sorted(files):
+    print(f)
+PY
+)
+  [[ ${#MIDIA[@]} -eq 0 ]] && { echo "nenhuma midia em: $ALVO"; exit 1; }
+  FILA=("${MIDIA[@]:$((N-1))}")
+else
+  [[ -f "$ALVO" ]] || { echo "nao encontrado: $ALVO"; exit 1; }
+  FILA=("$ALVO")
+fi
+
+# O GNOME apaga a tela por ociosidade; numa TV isso derruba a HDMI e parece um
+# F11 involuntario. Desliga durante a sessao e devolve os valores originais ao sair.
+BK="$HOME/.config/cinema-idle-backup"
+if [[ ! -f "$BK" ]]; then
+  d=$(gsettings get org.gnome.desktop.session idle-delay); d="${d#uint32 }"
+  if [[ "$d" != "0" ]]; then
+    printf 'DELAY=%s\nDIM=%s\nSS=%s\n' "$d" \
+      "$(gsettings get org.gnome.settings-daemon.plugins.power idle-dim)" \
+      "$(gsettings get org.gnome.desktop.screensaver idle-activation-enabled)" > "$BK"
+  fi
+fi
+restaura() {
+  [[ -n "${LIMPA_PID:-}" ]] && kill "$LIMPA_PID" 2>/dev/null || true
+  [[ -f "$BK" ]] || return 0
+  . "$BK"
+  gsettings set org.gnome.desktop.session idle-delay "$DELAY" 2>/dev/null || true
+  gsettings set org.gnome.settings-daemon.plugins.power idle-dim "$DIM" 2>/dev/null || true
+  gsettings set org.gnome.desktop.screensaver idle-activation-enabled "$SS" 2>/dev/null || true
+}
+trap restaura EXIT INT TERM
+gsettings set org.gnome.desktop.session idle-delay 0
+gsettings set org.gnome.settings-daemon.plugins.power idle-dim false
+gsettings set org.gnome.desktop.screensaver idle-activation-enabled false
+
+if [[ ${#FILA[@]} -gt 1 ]] && [[ -x "$HOME/.agents/skills/cinema/scripts/limpa-assistidos.py" ]]; then
+  if ! pgrep -f "limpa-assistidos.py" >/dev/null 2>&1; then
+    "$HOME/.agents/skills/cinema/scripts/limpa-assistidos.py" >/tmp/limpa-assistidos.log 2>&1 &
+    LIMPA_PID=$!
+  fi
+fi
+
+# Sem fone Bluetooth e com a TV na HDMI: som normal pela TV, estereo e sem o DSP do fone.
+# O alvo vai explicito porque o WirePlumber lembra o ultimo destino do mpv.
+TV_SINK=$(pactl list short sinks 2>/dev/null | grep -oE "alsa_output\.[^[:space:]]+\.hdmi-[^[:space:]]+" | head -n1 || true)
+if ! pactl list short sinks 2>/dev/null | grep -q bluez_output && [[ -n "$TV_SINK" ]]; then
+  [[ -z "${3:-}" ]] && case "${2:-}" in surround-*|noite) ;; *) PERFIL=estereo ;; esac
+  pactl set-default-sink "$TV_SINK" 2>/dev/null || true
+  ADEV="pipewire/$TV_SINK"
+  echo "   som: TV (sem fone conectado)"
+else
+  carregar_dsp_cinema
+  ADEV="pipewire/jamesdsp_sink"
+fi
+echo "▶  $(basename "${FILA[0]}")"
+[[ ${#FILA[@]} -gt 1 ]] && echo "   fila: ${#FILA[@]} itens   |   > proximo   < anterior"
+echo "   audio: $PERFIL   |   F1=imagem  F2=audio  F3=geometria  F4=TV  (Shift = volta)   |   b = deband   |   v = legenda"
+flatpak run io.mpv.Mpv --profile="$PERFIL" --audio-device="$ADEV" \
+  --input-ipc-server=/tmp/mpv-cinema.sock \
+  --log-file=/tmp/mpv-cinema.log \
+  "${FILA[@]}"

@@ -1,0 +1,6 @@
+# Identidade dos fones Bluetooth: arquivo local, fica fora do repositório.
+# Copie para ~/.config/musica/fones.conf e troque pelos MACs reais
+# (bluetoothctl devices). Lido pelo comando `cinema` e pela skill musica.
+# Formato KEY=VALUE, um por linha, MAC em maiúsculas separado por dois-pontos.
+FONE_INTRA_MAC=XX:XX:XX:XX:XX:XX
+FONE_SUPRA_MAC=XX:XX:XX:XX:XX:XX

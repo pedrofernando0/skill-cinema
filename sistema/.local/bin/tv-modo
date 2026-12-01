@@ -1,0 +1,96 @@
+#!/usr/bin/python3
+"""Alterna a configuracao de telas via Mutter (GNOME).
+   uso:  tv-modo status | cinema | so-tv | so-tv-24 | espelho | notebook
+   cinema  = notebook 1080p + TV em 3840x2160@60 estendida (TV primaria)
+   so-tv-24= idem, mas a 23,976 Hz: cadencia exata de cinema, sem pulldown 3:2
+   espelho = ambas espelhadas em 1080p (padrao atual)
+   notebook= so a tela do notebook
+"""
+import sys
+from gi.repository import Gio, GLib
+
+BUS = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+def call(method, params=None):
+    return BUS.call_sync("org.gnome.Mutter.DisplayConfig",
+                         "/org/gnome/Mutter/DisplayConfig",
+                         "org.gnome.Mutter.DisplayConfig",
+                         method, params, None, Gio.DBusCallFlags.NONE, -1, None)
+
+serial, monitors, logical, props = call("GetCurrentState").unpack()
+
+def best_mode(modes, want=None, hz=None):
+    """want=(w,h) ou None para o modo preferido; hz=taxa alvo (pega a mais proxima)"""
+    cand = []
+    for mid, w, h, refresh, scale, supported, flags in modes:
+        pref = bool(flags.get("is-preferred", False))
+        cur  = bool(flags.get("is-current", False))
+        cand.append((mid, w, h, refresh, pref, cur))
+    if want:
+        sel = [c for c in cand if (c[1], c[2]) == want]
+        if not sel:
+            return None
+        if hz is not None:
+            return min(sel, key=lambda c: abs(c[3] - hz))
+        return max(sel, key=lambda c: c[3])       # maior refresh
+    sel = [c for c in cand if c[4]] or cand
+    return max(sel, key=lambda c: (c[1]*c[2], c[3]))
+
+info = {}
+for (connector, vendor, product, mser), modes, mprops in monitors:
+    info[connector] = dict(spec=(connector, vendor, product, mser), modes=modes)
+
+edp = next((c for c in info if c.startswith("eDP")), None)
+tv  = next((c for c in info if c.startswith("HDMI") or c.startswith("DP")), None)
+
+if len(sys.argv) < 2 or sys.argv[1] == "status":
+    print(f"serial de config: {serial}")
+    for c, d in info.items():
+        cur = [m for m in d["modes"] if m[6].get("is-current")]
+        bm  = best_mode(d["modes"])
+        print(f"  {c:12} atual={cur[0][0] if cur else '-':<22} maximo={bm[1]}x{bm[2]}@{bm[3]:.0f}")
+    print(f"  monitores logicos ativos: {len(logical)}  "
+          f"({'ESPELHADO' if logical and len(logical[0][5])>1 else 'estendido/unico'})")
+    sys.exit(0)
+
+modo = sys.argv[1]
+if not tv and modo != "notebook":
+    sys.exit("TV nao detectada no HDMI.")
+
+def lm(x, y, scale, primary, mons):
+    return (x, y, scale, 0, primary, mons)
+
+if modo == "cinema":
+    m4k = best_mode(info[tv]["modes"], (3840, 2160)) or best_mode(info[tv]["modes"])
+    medp = best_mode(info[edp]["modes"], (1920, 1080))
+    print(f"TV  -> {m4k[1]}x{m4k[2]}@{m4k[3]:.0f}  (id {m4k[0]})")
+    print(f"note-> {medp[1]}x{medp[2]}@{medp[3]:.0f}")
+    cfg = [lm(0, 0, 1.0, False, [(edp, medp[0], {})]),
+           lm(1920, 0, 1.0, True, [(tv, m4k[0], {})])]
+elif modo == "espelho":
+    medp = best_mode(info[edp]["modes"], (1920, 1080))
+    mtv  = best_mode(info[tv]["modes"], (1920, 1080))
+    cfg = [lm(0, 0, 1.0, True, [(edp, medp[0], {}), (tv, mtv[0], {})])]
+elif modo == "so-tv":
+    m4k = best_mode(info[tv]["modes"], (3840, 2160)) or best_mode(info[tv]["modes"])
+    print(f"TV  -> {m4k[1]}x{m4k[2]}@{m4k[3]:.0f}   (tela do notebook desligada)")
+    cfg = [lm(0, 0, 1.0, True, [(tv, m4k[0], {})])]
+elif modo == "so-tv-24":
+    # 23,976 Hz e a cadencia nativa do material de cinema. A 60 Hz o driver
+    # repete quadros em 3:2 e a panoramica ganha judder; aqui cada quadro do
+    # filme recebe exatamente um refresh. A TV anuncia esse modo no EDID.
+    m24 = best_mode(info[tv]["modes"], (3840, 2160), hz=23.976)
+    if m24 is None or abs(m24[3] - 23.976) > 0.5:
+        sys.exit("esta TV nao anuncia 3840x2160 perto de 23,976 Hz")
+    print(f"TV  -> {m24[1]}x{m24[2]}@{m24[3]:.3f}   (cadencia de cinema, notebook desligado)")
+    cfg = [lm(0, 0, 1.0, True, [(tv, m24[0], {})])]
+elif modo == "notebook":
+    medp = best_mode(info[edp]["modes"])
+    cfg = [lm(0, 0, 1.0, True, [(edp, medp[0], {})])]
+else:
+    sys.exit("modo invalido: use status | cinema | so-tv | so-tv-24 | espelho | notebook")
+
+# method 1 = temporario (reverte sozinho se algo quebrar); 2 = persistente
+method = 2 if "--salvar" in sys.argv else 1
+call("ApplyMonitorsConfig",
+     GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (serial, method, cfg, {})))
+print(f"aplicado ({'persistente' if method==2 else 'temporario'}).")

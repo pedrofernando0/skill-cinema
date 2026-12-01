@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# calibrar — põe os padrões de calibração na TV, com o mpv em estado neutro.
+#   calibrar        do primeiro padrão em diante
+#   calibrar 5      a partir do 5º
+# Use '>' e '<' para andar entre os padrões. Cada um tem a instrução na tela.
+#
+# O equalizador do mpv é zerado aqui de propósito: calibrar a TV através de um
+# gamma que o player está aplicando calibra a soma dos dois, e o ajuste não
+# sobrevive à troca de perfil de imagem.
+set -euo pipefail
+
+PADROES="$HOME/calibracao-tv"
+[[ -d "$PADROES" ]] || { echo "padrões não encontrados em: $PADROES"; exit 1; }
+
+S=/tmp/mpv-cinema.sock
+(
+  for _ in $(seq 1 40); do
+    [[ -S "$S" ]] && break
+    sleep 0.5
+  done
+  [[ -S "$S" ]] || exit 0
+  sleep 1
+  for p in gamma brightness contrast saturation hue; do
+    echo "{\"command\":[\"set_property\",\"$p\",0]}" | socat - "$S" >/dev/null 2>&1 || true
+  done
+  echo '{"command":["show-text","equalizador do mpv zerado — ajuste agora e a TV",4000]}' \
+    | socat - "$S" >/dev/null 2>&1 || true
+) &
+
+exec "$HOME/.local/bin/cinema" "$PADROES" "$@"

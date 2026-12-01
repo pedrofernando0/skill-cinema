@@ -1,0 +1,57 @@
+#!/usr/bin/python3
+"""hz — troca só a taxa de atualização da TV, mantendo resolução e layout.
+   uso:  hz            mostra a taxa atual e as disponíveis
+         hz 24         3840x2160 @ 23,976 Hz — cadência de cinema, sem pulldown 3:2
+         hz 60         3840x2160 @ 60 Hz — padrão do desktop
+
+Existe porque a 60 Hz o driver repete quadros em 3:2 para exibir material de
+23,976 fps, e a panorâmica ganha judder. A 23,976 Hz cada quadro do filme
+recebe exatamente um refresh.
+
+Trocar o modo reconfigura a saída e pisca a tela por um instante.
+"""
+import sys
+from gi.repository import Gio, GLib
+
+BUS = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+
+def call(method, params=None):
+    return BUS.call_sync("org.gnome.Mutter.DisplayConfig",
+                         "/org/gnome/Mutter/DisplayConfig",
+                         "org.gnome.Mutter.DisplayConfig",
+                         method, params, None, Gio.DBusCallFlags.NONE, -1, None)
+
+
+serial, monitors, logical, props = call("GetCurrentState").unpack()
+
+tv = None
+for (connector, vendor, product, mser), modes, mprops in monitors:
+    if "HDMI" in connector:
+        tv = (connector, vendor, product, mser)
+        tv_modes = modes
+if tv is None:
+    sys.exit("nenhuma saída HDMI conectada")
+
+atual = [m for m in tv_modes if m[6].get("is-current")]
+cand = [m for m in tv_modes if (m[1], m[2]) == (3840, 2160)]
+
+if len(sys.argv) == 1:
+    if atual:
+        print(f"atual: {atual[0][1]}x{atual[0][2]} @ {atual[0][3]:.3f} Hz")
+    print("disponíveis em 4K:", "  ".join(f"{m[3]:.3f}" for m in sorted(cand, key=lambda m: -m[3])))
+    sys.exit(0)
+
+alvo = {"24": 23.976, "23.976": 23.976, "50": 50.0, "60": 60.0}.get(sys.argv[1])
+if alvo is None:
+    sys.exit("use: hz 24 | hz 50 | hz 60")
+
+m = min(cand, key=lambda c: abs(c[3] - alvo)) if cand else None
+if m is None or abs(m[3] - alvo) > 0.5:
+    sys.exit(f"a TV não anuncia 3840x2160 perto de {alvo} Hz")
+
+# Mantém o layout: um único monitor lógico com a TV, escala 1, primário.
+cfg = [(0, 0, 1.0, 0, True, [(tv[0], m[0], {})])]
+call("ApplyMonitorsConfig",
+     GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (serial, 1, cfg, {})))
+print(f"TV -> {m[1]}x{m[2]} @ {m[3]:.3f} Hz")
